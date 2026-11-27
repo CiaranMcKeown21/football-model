@@ -100,3 +100,59 @@ python3 -W ignore -m unittest discover -s tests -v
   - The note is appended to manager_notes; the approval note is kept.
   - The paper trade becomes `is_shadow=1`. It is still settled, to show what it would have returned, but it's left out of ROI, yield and CLV. Shadow results appear in their own section of the weekly report.
 - `loaders_round1.py`: the reproducible loader for the Round 1 odds (back prices only).
+
+## Asian-handicap line comparison (added 2026-11-27)
+
+Goal: for every fixture, log our model's fair AH line next to the Betfair Exchange main AH line, plus the result,
+so line accuracy and bias can be tracked over time. Research signal only; no agent places bets.
+
+**Fair line** (`ahline.py`, standard library, shared by fsys, DS:v0.1 `dc_model.fair_ah_line`, DS:v0.2-wf
+`dcwf.fair_ah_line`, `daily_lines.py` and the backfill): the quarter line where the home side's commission-free
+expected return at evens is closest to zero (ties go to the line nearer 0). Lines are home-perspective
+(-0.5 = home gives half a goal). "Cover prob" at a line = 1 / fair price there, comparable with 1/odds.
+
+**Tables** (immutable rows, audited, no deletes):
+- `ah_lines`: fixture, model_version, snapshot (`morning`|`close`), model lambdas/rho, model_line,
+  model_home_price, model_cover_prob_at_bf, bf_line (Betfair main line, nearest evens), bf back/lay home and away,
+  bf_liquidity_gbp (at best home back), bf_lay_liquidity_gbp, bf_implied_prob (+ bf_prob_method: margin-free from
+  home and away backs, else mid of home back/lay, else 1/back), gap_goals = model_line - bf_line (negative = model
+  rates HOME stronger), gap_prob = model cover prob - Betfair implied prob, specialist_confidence, PAPER stake fields
+  (stake_gbp, stake_selection HOME/AWAY/NONE, stake_odds, stake_ev_pct, stake_ev_gbp; EV computed exactly from the
+  goal matrix at Betfair's line with commission, default 5%), captured_at_utc, source, odds_id, notes.
+  Result fields (home goal diff, WIN/HALF_WIN/PUSH/HALF_LOSS/LOSS at both lines) are derived at read time from
+  `results`, so rows never need updating.
+- `context_notes`: fixture, team, category, note, confirmed_or_speculative, expected_line_impact, source, captured_at_utc.
+- `competitions.code`: PL, FACup, UCL, UEL, LaLiga, SerieA, Ligue1.
+
+**Commands**
+```
+fsys.py add-ah-line --fixture 1 --model DS:v0.2-wf --snapshot morning --lh 1.59 --la 1.27 --rho -0.067 \
+   --bf-line -0.25 --bf-back-home 2.17 --bf-lay-home 2.19 --bf-back-away 1.84 --bf-lay-away 1.86 \
+   --bf-liquidity 290.52 --captured-at 2026-11-27T18:49:07Z --source "Betfair ..." [--confidence med] \
+   [--stake 10 --stake-selection HOME [--stake-odds 2.17]] [--model-line -0.25 instead of lambdas]
+fsys.py add-context --fixture 1 --team Chelsea --category injury --note "..." --status confirmed|speculative \
+   --impact "+0.25 to home (estimate)" --source "..." [--captured-at ...]
+fsys.py ah-report [--date 2026-11-28 | --from --to] [--model] [--competition LaLiga] [--flagged] [--json] [--out]
+     # |gap| >= 0.5 FLAG, >= 0.25 WATCH
+fsys.py ah-review [--model] [--competition] [--from --to] [--json] [--save]
+     # settled fixtures: mean / MAE of model line vs Betfair CLOSING line; bias by team (team perspective), home fav /
+     # home dog / level, competition, gap bucket; flagged-game (morning |gap|>=0.5) cover rate and return at evens and at
+     # Betfair back after commission; Betfair line movement morning->close toward/away from our line; n<30 / n<100 flags.
+```
+**Sheets**: `export` writes `ah_lines.csv` -> tab **AH Lines** (one row per snapshot; columns fixture_id, kickoff_utc,
+competition, home_team, away_team, model_version, model_ah_line, model_home_price, betfair_ah_line, betfair_back,
+betfair_lay, betfair_liquidity_gbp, snapshot, gap_goals, flag, specialist_confidence, stake_gbp, stake_selection,
+stake_odds, stake_ev_pct, stake_ev_gbp, result_score, model_line_outcome, betfair_line_outcome, notes),
+`context.csv` -> tab **Context**, and `ah_lines_raw.csv` (every column). `_manifest.json` maps files to tab names.
+
+**Daily model lines** - `python3 daily_lines.py 2026-11-28 [--leagues PL,LaLiga,SerieA,Ligue1] [--fixtures f.csv] [--no-refresh]`
+fits DS:v0.1 and DS:v0.2-wf per league on that league's own football-data.co.uk data (E0, SP1, I1, F1) up to the
+date, re-downloads the current-season file (logged with URL, UTC time and SHA256 in
+`backtest/data/live/SOURCES_live.csv`; the frozen backtest inputs in `backtest/data/raw` are never modified) and
+writes `lines/<date>/model_lines.json|csv` (lambdas, rho, fair line and price, cover-prob ladder). Fixtures come from
+football.db for that date, or a CSV. La Liga / Serie A / Ligue 1 fits use the PL hyperparameters and have NOT been
+validated out-of-sample for those leagues yet.
+
+**Backfill (PL, sandbox only)** - `python3 backtest/ah_backfill.py` -> `backtest/results/ah_line_accuracy.md|json`
+and `ah_backfill_rows.csv`: walk-forward fair lines vs football-data's market closing AH line on the 490-match test
+slice. Never written to football.db.

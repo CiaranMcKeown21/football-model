@@ -21,7 +21,7 @@ copy_code() { # src_dir dest_dir  (code/doc files only, recursive, no data)
 
 # system/
 mkdir -p system/tests
-for f in fsys.py schema.sql loaders_round1.py README.md; do
+for f in fsys.py ahline.py daily_lines.py schema.sql loaders_round1.py README.md; do
   [ -f "$SYS/$f" ] && cp "$SYS/$f" system/ || echo "skip: $SYS/$f"
 done
 cp "$SYS"/*.sh system/ 2>/dev/null || true

@@ -28,7 +28,9 @@ class DB(unittest.TestCase):
         self.f = fsys.add_fixture(self.con, "Premier League", "SYN Home", "SYN Away", "2030-01-01T15:00Z")
     def test_competitions_seeded(self):
         names = [r[0] for r in self.con.execute("SELECT name FROM competitions ORDER BY id")]
-        self.assertEqual(names, ["Premier League", "FA Cup", "Champions League", "Europa League"])
+        self.assertEqual(names, ["Premier League", "FA Cup", "Champions League", "Europa League", "La Liga", "Serie A", "Ligue 1"])
+        codes = dict(self.con.execute("SELECT name, code FROM competitions").fetchall())
+        self.assertEqual((codes["La Liga"], codes["Serie A"], codes["Ligue 1"], codes["Premier League"]), ("LaLiga", "SerieA", "Ligue1", "PL"))
     def test_audit_written_and_append_only(self):
         n0 = self.con.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0]
         fsys.add_prediction(self.con, self.f, "1X2", "HOME", None, 0.5, "SYN:1", at="2029-12-31")

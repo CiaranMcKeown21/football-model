@@ -152,3 +152,21 @@ def logloss_brier(P, res):
     ll = -np.mean(np.log((P * Y).sum(1)))
     br = np.mean(((P - Y) ** 2).sum(1))
     return float(ll), float(br)
+
+
+# --- Asian-handicap fair line (shared implementation: football-system/ahline.py) --------------
+# Added 2026-11-27 for the AH line-comparison workflow. Does NOT change any prediction or MODEL_VERSION.
+def _import_ahline():
+    import os, sys, importlib
+    here = os.path.dirname(os.path.abspath(__file__))
+    for p in (os.environ.get("FSYS_DIR"), os.path.join(here, "..", "system"), "/workspace/football-system"):
+        if p and os.path.exists(os.path.join(p, "ahline.py")) and p not in sys.path:
+            sys.path.insert(0, p)
+    return importlib.import_module("ahline")
+
+
+def fair_ah_line(M):
+    """Fair home-perspective AH line from a score matrix: the quarter line where the home side's
+    commission-free expected return at evens is closest to zero. Returns dict(line, home_price,
+    home_cover_prob, ev_at_evens). Use ahline.cover_prob(M, line) for the probability at any other line."""
+    return _import_ahline().fair_line(M)

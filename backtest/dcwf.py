@@ -30,10 +30,12 @@ ODDS_COLS = ["AvgH", "AvgD", "AvgA", "AvgCH", "AvgCD", "AvgCA", "PSH", "PSD", "P
              "BFEAHH", "BFEAHA", "BFECAHH", "BFECAHA"]
 
 
-def load_all():
+def load_all(paths=None):
+    """paths: optional {season: csv_path} overrides (e.g. a refreshed current-season file); default data/raw/E0_<s>.csv."""
     out = []
+    paths = paths or {}
     for s in SEASONS:
-        d = pd.read_csv(os.path.join(RAW, f"E0_{s}.csv"), encoding="latin-1")
+        d = pd.read_csv(paths.get(s, os.path.join(RAW, f"E0_{s}.csv")), encoding="latin-1")
         d = d[d["HomeTeam"].notna() & d["FTHG"].notna()].copy()
         d["Date"] = pd.to_datetime(d["Date"], dayfirst=True)
         d["season"] = s
@@ -180,6 +182,16 @@ def ah_ev(M, line_home, odds, side, commission=0.0):
             if side == "H": ev += M[i, j] * ah_settle(i - j, line_home, odds, commission)
             else: ev += M[i, j] * ah_settle(j - i, -line_home, odds, commission)
     return ev
+
+
+def fair_ah_line(M):
+    """Fair home-perspective AH line from a score matrix (shared implementation in ../ahline.py)."""
+    import sys
+    p = os.path.dirname(HERE)
+    if p not in sys.path:
+        sys.path.insert(0, p)
+    import ahline
+    return ahline.fair_line(M)
 
 
 def config_name(c):

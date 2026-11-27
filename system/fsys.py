@@ -9,6 +9,9 @@ import argparse, csv, datetime as dt, json, math, os, sqlite3, sys
 from collections import defaultdict
 from contextlib import contextmanager
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ahline
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DB = os.environ.get("FSYS_DB", os.path.join(HERE, "football.db"))
 EXPORT_DIR = os.path.join(HERE, "sheets-export")
@@ -19,7 +22,10 @@ LINE_MARKETS = {"OU", "AH"}
 FIXTURE_STATUSES = ("SCHEDULED", "LIVE", "FT", "POSTPONED", "CANCELLED", "ABANDONED")
 ROLES = ("statistician", "odds_collector", "match_intelligence", "strategist", "manager")
 DEFAULT_COMPETITIONS = [("Premier League", "England"), ("FA Cup", "England"),
-                        ("Champions League", "Europe"), ("Europa League", "Europe")]
+                        ("Champions League", "Europe"), ("Europa League", "Europe"),
+                        ("La Liga", "Spain"), ("Serie A", "Italy"), ("Ligue 1", "France")]
+COMPETITION_CODES = {"Premier League": "PL", "FA Cup": "FACup", "Champions League": "UCL", "Europa League": "UEL",
+                     "La Liga": "LaLiga", "Serie A": "SerieA", "Ligue 1": "Ligue1"}
 MIN_N = 100          # below this a sample is flagged SMALL
 VERY_SMALL_N = 30
 TS = "strftime('%Y-%m-%dT%H:%M:%SZ','now')"
@@ -151,6 +157,51 @@ CREATE TABLE IF NOT EXISTS metrics (               -- saved metric snapshots (Sh
   staked REAL, pnl REAL, yield REAL, roi REAL, clv_pct REAL, beat_close_rate REAL,
   sample_flag TEXT);
 
+CREATE TABLE IF NOT EXISTS ah_lines (              -- model fair AH line vs Betfair Exchange main AH line (one snapshot per row; immutable)
+  id INTEGER PRIMARY KEY,
+  fixture_id INTEGER NOT NULL REFERENCES fixtures(id),
+  model_version_id INTEGER NOT NULL REFERENCES model_versions(id),
+  snapshot TEXT NOT NULL CHECK (snapshot IN ('morning','close')),
+  model_lambda_home REAL, model_lambda_away REAL, model_rho REAL,   -- inputs, when computed from the goal model
+  model_line REAL NOT NULL CHECK (model_line*4 = CAST(model_line*4 AS INTEGER)),   -- home perspective, quarter steps
+  model_home_price REAL CHECK (model_home_price IS NULL OR model_home_price > 1),  -- fair home price on model_line
+  model_cover_prob_at_bf REAL CHECK (model_cover_prob_at_bf IS NULL OR (model_cover_prob_at_bf >= 0 AND model_cover_prob_at_bf <= 1)),
+  bf_line REAL NOT NULL CHECK (bf_line*4 = CAST(bf_line*4 AS INTEGER)),           -- Betfair main line (nearest evens), home perspective
+  bf_back_home REAL CHECK (bf_back_home IS NULL OR bf_back_home > 1),
+  bf_lay_home REAL CHECK (bf_lay_home IS NULL OR bf_lay_home > 1),
+  bf_back_away REAL CHECK (bf_back_away IS NULL OR bf_back_away > 1),
+  bf_lay_away REAL CHECK (bf_lay_away IS NULL OR bf_lay_away > 1),
+  bf_liquidity_gbp REAL,            -- GBP available at best home back price
+  bf_lay_liquidity_gbp REAL,        -- GBP available at best home lay price
+  bf_implied_prob REAL,             -- Betfair home-cover implied prob at bf_line
+  bf_prob_method TEXT,
+  gap_goals REAL NOT NULL,          -- model_line - bf_line (negative = model rates HOME stronger than Betfair)
+  gap_prob REAL,                    -- model_cover_prob_at_bf - bf_implied_prob
+  specialist_confidence TEXT,       -- e.g. low / med / high or 0-100, as given by the specialist
+  stake_gbp REAL CHECK (stake_gbp IS NULL OR stake_gbp >= 0),     -- PAPER stake suggestion only
+  stake_selection TEXT CHECK (stake_selection IS NULL OR stake_selection IN ('HOME','AWAY','NONE')),
+  stake_odds REAL CHECK (stake_odds IS NULL OR stake_odds > 1),
+  stake_ev_pct REAL, stake_ev_gbp REAL,
+  commission REAL NOT NULL DEFAULT 0.05,
+  captured_at_utc TEXT NOT NULL,    -- Betfair price capture time
+  source TEXT NOT NULL,
+  odds_id INTEGER REFERENCES odds(id),
+  notes TEXT, agent TEXT NOT NULL DEFAULT 'manager',
+  created_at TEXT NOT NULL DEFAULT ({TS}),
+  UNIQUE (fixture_id, model_version_id, snapshot, captured_at_utc));
+
+CREATE TABLE IF NOT EXISTS context_notes (         -- team news / context (Sheets 'Context' tab; immutable)
+  id INTEGER PRIMARY KEY,
+  fixture_id INTEGER REFERENCES fixtures(id),
+  team TEXT, category TEXT NOT NULL,              -- injury | suspension | lineup | manager | motivation | weather | other ...
+  note TEXT NOT NULL,
+  confirmed_or_speculative TEXT NOT NULL CHECK (confirmed_or_speculative IN ('confirmed','speculative')),
+  expected_line_impact TEXT,                      -- e.g. '+0.25 to away' (estimate, say so)
+  source TEXT NOT NULL,
+  captured_at_utc TEXT NOT NULL,
+  agent TEXT NOT NULL DEFAULT 'match_intelligence',
+  created_at TEXT NOT NULL DEFAULT ({TS}));
+
 CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY, ts TEXT NOT NULL, actor TEXT NOT NULL,
   entity TEXT NOT NULL, entity_id INTEGER, action TEXT NOT NULL CHECK (action IN ('INSERT','UPDATE','DELETE')),
@@ -160,6 +211,8 @@ CREATE INDEX IF NOT EXISTS ix_pred_fix ON predictions(fixture_id, market, select
 CREATE INDEX IF NOT EXISTS ix_odds_fix ON odds(fixture_id, market, selection, bookmaker);
 CREATE INDEX IF NOT EXISTS ix_rec_fix ON recommendations(fixture_id);
 CREATE INDEX IF NOT EXISTS ix_audit_entity ON audit_log(entity, entity_id);
+CREATE INDEX IF NOT EXISTS ix_ah_fix ON ah_lines(fixture_id, model_version_id, snapshot);
+CREATE INDEX IF NOT EXISTS ix_ctx_fix ON context_notes(fixture_id);
 
 -- audit_log is append-only
 CREATE TRIGGER IF NOT EXISTS trg_audit_log_no_update BEFORE UPDATE ON audit_log
@@ -191,10 +244,14 @@ CREATE TRIGGER IF NOT EXISTS trg_model_params_immutable BEFORE UPDATE ON model_v
 WHEN NEW.params IS NOT OLD.params OR NEW.name IS NOT OLD.name OR NEW.version IS NOT OLD.version
   OR NEW.trained_until IS NOT OLD.trained_until
 BEGIN SELECT RAISE(ABORT, 'model versions are immutable; create a new version'); END;
+CREATE TRIGGER IF NOT EXISTS trg_ah_lines_immutable BEFORE UPDATE ON ah_lines
+BEGIN SELECT RAISE(ABORT, 'ah_lines rows are immutable; insert a new snapshot instead'); END;
+CREATE TRIGGER IF NOT EXISTS trg_context_notes_immutable BEFORE UPDATE ON context_notes
+BEGIN SELECT RAISE(ABORT, 'context notes are immutable; add a new note instead'); END;
 """
 
 AUDITED = ["competitions", "teams", "fixtures", "model_versions", "predictions", "odds", "reports",
-           "recommendations", "results", "paper_trades", "experiments", "metrics"]
+           "recommendations", "results", "paper_trades", "experiments", "metrics", "ah_lines", "context_notes"]
 NO_DELETE = AUDITED  # permanent record: no deletes anywhere (use statuses instead)
 
 # Sheets views: one per tab, human-readable (names instead of ids). tab -> SQL
@@ -224,7 +281,13 @@ SHEET_VIEWS = {
  "metrics": "SELECT * FROM metrics ORDER BY id",
  "competitions": "SELECT * FROM competitions ORDER BY id",
  "teams": "SELECT * FROM teams ORDER BY id",
+ "ah_lines_raw": "SELECT * FROM ah_lines ORDER BY id",
+ "context": """SELECT id AS note_id, fixture_id, team, category, note, confirmed_or_speculative, expected_line_impact,
+   source, captured_at_utc FROM context_notes ORDER BY id""",
 }
+# Python-built tabs (derived columns, e.g. AH outcomes from results). file stem -> Sheets tab name
+DERIVED_TABS = {"ah_lines": "AH Lines"}
+TAB_NAMES = {"context": "Context", "ah_lines_raw": "ah_lines_raw"}
 
 # ----------------------------------------------------------------------------- db
 
@@ -284,7 +347,8 @@ MIGRATIONS = [("recommendations", "commission", "REAL NOT NULL DEFAULT 0 CHECK (
               ("paper_trades", "commission", "REAL NOT NULL DEFAULT 0"),
               ("recommendations", "withdrawn_at", "TEXT"),
               ("paper_trades", "is_shadow", "INTEGER NOT NULL DEFAULT 0"),
-              ("paper_trades", "shadow_reason", "TEXT")]
+              ("paper_trades", "shadow_reason", "TEXT"),
+              ("competitions", "code", "TEXT")]
 
 def migrate(con):
     old = con.execute("SELECT sql FROM sqlite_master WHERE name='trg_rec_decision_final'").fetchone()
@@ -311,6 +375,7 @@ def init_db(db=DEFAULT_DB, seed_competitions=True):
         with tx(con, "system:init"):
             for name, country in DEFAULT_COMPETITIONS:
                 con.execute("INSERT OR IGNORE INTO competitions(name,country) VALUES(?,?)", (name, country))
+                con.execute("UPDATE competitions SET code=? WHERE name=? AND code IS NULL", (COMPETITION_CODES.get(name), name))
     return con
 
 def dump_schema(con, path):
@@ -958,6 +1023,276 @@ def weekly_report(con, week_ending=None, bankroll=100.0, min_n=MIN_N):
           f"- Settled trades without closing odds (no CLV): {sum(1 for t in all_t if t['clv_pct'] is None)} of {len(all_t)}"]
     return "\n".join(L) + "\n"
 
+
+# ----------------------------------------------------------------------------- AH line comparison
+
+AH_COMMISSION = 0.05   # Betfair Exchange commission on net winnings
+
+def resolve_competition(con, ref):
+    r = con.execute("SELECT id FROM competitions WHERE name=? OR code=?", (ref, ref)).fetchone()
+    if not r:
+        raise ValueError(f"unknown competition {ref!r}")
+    return r[0]
+
+def add_ah_line(con, fixture_id, model, snapshot, bf_line, captured_at, source,
+                lh=None, la=None, rho=None, model_line=None, model_home_price=None, model_cover_prob_at_bf=None,
+                bf_back_home=None, bf_lay_home=None, bf_back_away=None, bf_lay_away=None,
+                bf_liquidity_gbp=None, bf_lay_liquidity_gbp=None, odds_id=None,
+                specialist_confidence=None, stake_gbp=None, stake_selection=None, stake_odds=None,
+                stake_ev_pct=None, stake_ev_gbp=None, commission=AH_COMMISSION, notes=None, agent="manager"):
+    """Insert one immutable model-vs-Betfair AH snapshot. Give lambdas (lh, la[, rho]) to compute the model
+    side from the Dixon-Coles goal matrix, or give model_line (+ optional price / cover prob) directly."""
+    fixture_row(con, fixture_id)
+    snapshot = snapshot.lower()
+    if snapshot not in ("morning", "close"):
+        raise ValueError("snapshot must be morning or close")
+    bf_line = float(bf_line)
+    if not ahline.is_quarter_step(bf_line):
+        raise ValueError("bf_line must be a multiple of 0.25")
+    if not source:
+        raise ValueError("source is required")
+    captured_at = utc(captured_at)
+    if not captured_at:
+        raise ValueError("captured_at is required")
+    dist = None
+    if lh is not None and la is not None:
+        dist = ahline.margin_dist(ahline.dc_matrix(float(lh), float(la), float(rho or 0.0)))
+        fl = ahline.fair_line(dist)
+        if model_line is not None and abs(float(model_line) - fl["line"]) > 1e-9:
+            raise ValueError(f"model_line {model_line} disagrees with lambdas' fair line {fl['line']}")
+        model_line, model_home_price = fl["line"], fl["home_price"]
+        model_cover_prob_at_bf = ahline.cover_prob(dist, bf_line)
+    if model_line is None:
+        raise ValueError("give lambdas (--lh/--la) or --model-line")
+    model_line = float(model_line)
+    if not ahline.is_quarter_step(model_line):
+        raise ValueError("model_line must be a multiple of 0.25")
+    imp, method = ahline.implied_home_prob(bf_back_home, bf_lay_home, bf_back_away, bf_lay_away)
+    gap_goals = model_line - bf_line
+    gap_prob = (model_cover_prob_at_bf - imp) if (model_cover_prob_at_bf is not None and imp is not None) else None
+    if stake_selection:
+        stake_selection = stake_selection.upper()
+        if stake_selection not in ("HOME", "AWAY", "NONE"):
+            raise ValueError("stake_selection must be HOME, AWAY or NONE")
+        if stake_selection != "NONE" and stake_odds is None:
+            stake_odds = bf_back_home if stake_selection == "HOME" else bf_back_away
+        if stake_selection != "NONE" and dist is not None and stake_odds and stake_ev_pct is None:
+            stake_ev_pct = 100 * ahline.expected_return(dist, bf_line, float(stake_odds), commission, stake_selection)
+        if stake_ev_pct is not None and stake_gbp is not None and stake_ev_gbp is None:
+            stake_ev_gbp = stake_gbp * stake_ev_pct / 100
+    vals = dict(fixture_id=fixture_id, model_version_id=resolve_model(con, model), snapshot=snapshot,
+                model_lambda_home=lh, model_lambda_away=la, model_rho=rho, model_line=model_line,
+                model_home_price=model_home_price, model_cover_prob_at_bf=model_cover_prob_at_bf, bf_line=bf_line,
+                bf_back_home=bf_back_home, bf_lay_home=bf_lay_home, bf_back_away=bf_back_away, bf_lay_away=bf_lay_away,
+                bf_liquidity_gbp=bf_liquidity_gbp, bf_lay_liquidity_gbp=bf_lay_liquidity_gbp, bf_implied_prob=imp,
+                bf_prob_method=method, gap_goals=gap_goals, gap_prob=gap_prob, specialist_confidence=specialist_confidence,
+                stake_gbp=stake_gbp, stake_selection=stake_selection, stake_odds=stake_odds, stake_ev_pct=stake_ev_pct,
+                stake_ev_gbp=stake_ev_gbp, commission=commission, captured_at_utc=captured_at, source=source,
+                odds_id=odds_id, notes=notes, agent=agent)
+    with tx(con, agent):
+        return con.execute(f"INSERT INTO ah_lines({','.join(vals)}) VALUES({','.join('?' * len(vals))})",
+                           list(vals.values())).lastrowid
+
+def add_context(con, category, note, status, source, captured_at=None, fixture_id=None, team=None,
+                expected_line_impact=None, agent="match_intelligence"):
+    if fixture_id is not None:
+        fixture_row(con, fixture_id)
+    status = status.lower()
+    if status not in ("confirmed", "speculative"):
+        raise ValueError("confirmed_or_speculative must be 'confirmed' or 'speculative'")
+    if not source:
+        raise ValueError("source is required")
+    with tx(con, agent):
+        return con.execute("INSERT INTO context_notes(fixture_id,team,category,note,confirmed_or_speculative,expected_line_impact,"
+                           "source,captured_at_utc,agent) VALUES(?,?,?,?,?,?,?,?,?)",
+                           (fixture_id, team, category, note, status, expected_line_impact, source,
+                            utc(captured_at) or now_utc(), agent)).lastrowid
+
+AH_SHEET_COLS = ["fixture_id", "kickoff_utc", "competition", "home_team", "away_team", "model_version", "model_ah_line",
+                 "model_home_price", "betfair_ah_line", "betfair_back", "betfair_lay", "betfair_liquidity_gbp", "snapshot",
+                 "gap_goals", "flag", "specialist_confidence", "stake_gbp", "stake_selection", "stake_odds", "stake_ev_pct",
+                 "stake_ev_gbp", "result_score", "model_line_outcome", "betfair_line_outcome", "notes"]
+
+def load_ah_rows(con, frm=None, to=None, model=None, competition=None, latest_only=True):
+    """ah_lines joined with fixture/result; latest row per (fixture, model, snapshot) unless latest_only=False.
+    Adds derived home_goal_diff and HOME-side outcomes at the model line and the Betfair line."""
+    q = """SELECT l.*, f.kickoff_utc, c.name AS competition, h.name AS home_team, a.name AS away_team,
+           mv.name||':'||mv.version AS model_version, r.home_goals, r.away_goals
+           FROM ah_lines l JOIN fixtures f ON f.id=l.fixture_id JOIN competitions c ON c.id=f.competition_id
+           JOIN teams h ON h.id=f.home_team_id JOIN teams a ON a.id=f.away_team_id
+           JOIN model_versions mv ON mv.id=l.model_version_id LEFT JOIN results r ON r.fixture_id=f.id WHERE 1=1"""
+    args = []
+    if frm: q += " AND f.kickoff_utc >= ?"; args.append(utc(frm))
+    if to: q += " AND f.kickoff_utc < ?"; args.append(utc(to))
+    if model: q += " AND l.model_version_id = ?"; args.append(resolve_model(con, model))
+    if competition: q += " AND f.competition_id = ?"; args.append(resolve_competition(con, competition))
+    q += " ORDER BY f.kickoff_utc, l.fixture_id, mv.id, l.snapshot DESC, l.captured_at_utc, l.id"
+    rows = [dict(r) for r in con.execute(q, args)]
+    if latest_only:
+        last = {}
+        for r in rows:
+            last[(r["fixture_id"], r["model_version_id"], r["snapshot"])] = r
+        rows = [r for r in rows if last[(r["fixture_id"], r["model_version_id"], r["snapshot"])] is r]
+    for r in rows:
+        r["flag"] = ahline.flag_for_gap(r["gap_goals"])
+        if r["home_goals"] is not None:
+            r["home_goal_diff"] = r["home_goals"] - r["away_goals"]
+            r["result_score"] = f"{r['home_goals']}-{r['away_goals']}"
+            r["model_line_outcome"] = ahline.ah_outcome(r["home_goals"], r["away_goals"], r["model_line"])
+            r["betfair_line_outcome"] = ahline.ah_outcome(r["home_goals"], r["away_goals"], r["bf_line"])
+        else:
+            r["home_goal_diff"] = r["result_score"] = r["model_line_outcome"] = r["betfair_line_outcome"] = None
+    return rows
+
+def ah_sheet_row(r):
+    return {"fixture_id": r["fixture_id"], "kickoff_utc": r["kickoff_utc"], "competition": r["competition"],
+            "home_team": r["home_team"], "away_team": r["away_team"], "model_version": r["model_version"],
+            "model_ah_line": r["model_line"], "model_home_price": None if r["model_home_price"] is None else round(r["model_home_price"], 3),
+            "betfair_ah_line": r["bf_line"], "betfair_back": r["bf_back_home"], "betfair_lay": r["bf_lay_home"],
+            "betfair_liquidity_gbp": r["bf_liquidity_gbp"], "snapshot": r["snapshot"], "gap_goals": r["gap_goals"],
+            "flag": r["flag"], "specialist_confidence": r["specialist_confidence"], "stake_gbp": r["stake_gbp"],
+            "stake_selection": r["stake_selection"], "stake_odds": r["stake_odds"],
+            "stake_ev_pct": None if r["stake_ev_pct"] is None else round(r["stake_ev_pct"], 2),
+            "stake_ev_gbp": None if r["stake_ev_gbp"] is None else round(r["stake_ev_gbp"], 2),
+            "result_score": r["result_score"], "model_line_outcome": r["model_line_outcome"],
+            "betfair_line_outcome": r["betfair_line_outcome"], "notes": r["notes"]}
+
+def _fmtp(x, nd=3):
+    return "" if x is None else f"{x:.{nd}f}"
+
+def ah_report(con, frm=None, to=None, model=None, competition=None, only_flagged=False):
+    rows = load_ah_rows(con, frm, to, model, competition)
+    if only_flagged:
+        rows = [r for r in rows if r["flag"]]
+    L = [f"# AH line comparison ({frm or 'start'} -> {to or 'end'})", "",
+         "gap = model line - Betfair line (home perspective; negative = model rates HOME stronger). "
+         "|gap| >= 0.5 FLAG, >= 0.25 WATCH. Research signal only - not a bet instruction.", ""]
+    H = ["fixture", "kickoff (UTC)", "comp", "model", "snap", "model line", "fair px", "BF line", "back/lay", "liq £",
+         "gap", "gap prob", "flag", "conf", "stake", "result", "model-line / BF-line outcome"]
+    out = []
+    for r in rows:
+        stake = "" if not r["stake_selection"] or r["stake_selection"] == "NONE" else \
+            f"£{r['stake_gbp'] or 0:g} {r['stake_selection']} @{r['stake_odds']} EV {_fmtp(r['stake_ev_pct'], 1)}%"
+        out.append([f"{r['fixture_id']} {r['home_team']} v {r['away_team']}", r["kickoff_utc"][:16], r["competition"],
+                    r["model_version"], r["snapshot"], ahline.fmt_line(r["model_line"]), _fmtp(r["model_home_price"]),
+                    ahline.fmt_line(r["bf_line"]), f"{r['bf_back_home'] or '-'}/{r['bf_lay_home'] or '-'}",
+                    "" if r["bf_liquidity_gbp"] is None else f"{r['bf_liquidity_gbp']:.0f}",
+                    f"{r['gap_goals']:+.2f}", "" if r["gap_prob"] is None else f"{100 * r['gap_prob']:+.1f}pp",
+                    r["flag"], r["specialist_confidence"] or "", stake, r["result_score"] or "",
+                    f"{r['model_line_outcome']} / {r['betfair_line_outcome']}" if r["result_score"] else ""])
+    L.append(md_table(H, out) if out else "_no AH line rows in range_")
+    return "\n".join(L) + "\n", rows
+
+def _ret(outcome):
+    return ahline.outcome_return(outcome, 2.0, 0.0)
+
+def _agg(errs):
+    n = len(errs)
+    if not n:
+        return None
+    return {"n": n, "mean": sum(errs) / n, "mae": sum(abs(e) for e in errs) / n, "flag": sample_flag(n)}
+
+def ah_review(con, model=None, frm=None, to=None, competition=None, min_n=MIN_N):
+    """Line accuracy & bias over SETTLED fixtures: model line vs Betfair CLOSING line; flagged-game cover rate
+    (morning flags) and Betfair line movement morning->close toward/away from our line."""
+    rows = [r for r in load_ah_rows(con, frm, to, model, competition) if r["home_goals"] is not None]
+    by = defaultdict(dict)
+    for r in rows:
+        by[(r["fixture_id"], r["model_version_id"])][r["snapshot"]] = r
+    out = {"generated_at": now_utc(), "n_settled_fixture_models": len(by), "models": {}}
+    for mid in sorted({k[1] for k in by}):
+        pairs = {k: v for k, v in by.items() if k[1] == mid}
+        close = [v["close"] for v in pairs.values() if "close" in v]
+        name = (close or [next(iter(v.values())) for v in pairs.values()])[0]["model_version"]
+        M = {"n_fixtures": len(pairs), "n_with_close": len(close)}
+        errs = [c["gap_goals"] for c in close]
+        M["overall"] = _agg(errs)
+        pg = [c["gap_prob"] for c in close if c["gap_prob"] is not None]
+        M["gap_prob_at_close"] = _agg(pg)
+        seg = defaultdict(list)
+        for c in close:
+            seg[("team", c["home_team"])].append(c["gap_goals"])        # team perspective: negative = we rate team stronger
+            seg[("team", c["away_team"])].append(-c["gap_goals"])
+            fav = "home fav (BF line<0)" if c["bf_line"] < 0 else "home dog (BF line>0)" if c["bf_line"] > 0 else "level (BF line 0)"
+            seg[("home_fav_dog", fav)].append(c["gap_goals"])
+            seg[("competition", c["competition"])].append(c["gap_goals"])
+            g = c["gap_goals"]
+            b = "|gap|>=0.5 model rates home stronger" if g <= -0.5 else "gap -0.25" if g == -0.25 else "gap 0" if g == 0 else \
+                "gap +0.25" if g == 0.25 else "|gap|>=0.5 model rates away stronger"
+            seg[("gap_bucket", b)].append(g)
+        M["by"] = defaultdict(dict)
+        for (dim, k), v in sorted(seg.items()):
+            M["by"][dim][k] = _agg(v)
+        # flagged games (morning flag preferred: that is when the digest is issued)
+        fl = []
+        for v in pairs.values():
+            s = v.get("morning") or v.get("close")
+            if s and abs(s["gap_goals"]) >= 0.5 - 1e-9:
+                side = "HOME" if s["gap_goals"] < 0 else "AWAY"
+                o = ahline.ah_outcome(s["home_goals"], s["away_goals"], s["bf_line"], side)
+                px = s["bf_back_home"] if side == "HOME" else s["bf_back_away"]
+                fl.append((o, _ret(o), ahline.outcome_return(o, px, s["commission"]) if px else None))
+        cnt = defaultdict(int)
+        for o, _, _ in fl:
+            cnt[o] += 1
+        pnl = [p for _, _, p in fl if p is not None]
+        M["flagged"] = {"n": len(fl), "outcomes": dict(cnt),
+                        "cover_rate": (sum(1 for o, _, _ in fl if o in ("WIN", "HALF_WIN")) / len(fl)) if fl else None,
+                        "mean_return_at_evens": (sum(r for _, r, _ in fl) / len(fl)) if fl else None,
+                        "n_priced": len(pnl), "mean_return_at_bf_back_after_comm": (sum(pnl) / len(pnl)) if pnl else None,
+                        "flag": sample_flag(len(fl), min_n)}
+        # line movement morning -> close
+        mv = defaultdict(int)
+        for v in pairs.values():
+            if "morning" in v and "close" in v:
+                m0, c1 = v["morning"], v["close"]
+                want = m0["model_line"] - m0["bf_line"]
+                move = c1["bf_line"] - m0["bf_line"]
+                if move == 0 and m0["bf_line"] == c1["bf_line"] and m0["bf_implied_prob"] is not None and c1["bf_implied_prob"] is not None \
+                        and m0["model_cover_prob_at_bf"] is not None:
+                    want = m0["model_cover_prob_at_bf"] - m0["bf_implied_prob"]; move = c1["bf_implied_prob"] - m0["bf_implied_prob"]
+                    # same line: higher home cover prob == line moving toward home (more negative), sign flip
+                    want, move = -want, -move
+                if abs(move) < 1e-9 or abs(want) < 1e-9:
+                    mv["no_move_or_no_view"] += 1
+                elif (move > 0) == (want > 0):
+                    mv["toward_model"] += 1
+                else:
+                    mv["away_from_model"] += 1
+        n_mv = sum(mv.values())
+        M["line_movement"] = dict(mv, n=n_mv, flag=sample_flag(n_mv, min_n))
+        out["models"][name] = M
+    return out
+
+def ah_review_markdown(rv, min_n=MIN_N):
+    L = [f"# AH line review (generated {rv['generated_at']})", "",
+         "Error = model fair line - Betfair CLOSING main line (goals, home perspective; negative = model rates the home "
+         "side / named team stronger than Betfair). Settled fixtures only. "
+         f"Samples n<{VERY_SMALL_N} = no conclusions; n<{min_n} = indicative only.", ""]
+    if not rv["models"]:
+        L.append("_no settled fixtures with AH line rows yet_")
+    for name, M in rv["models"].items():
+        L += [f"## {name}", f"- fixtures: {M['n_fixtures']} (with closing snapshot: {M['n_with_close']})"]
+        o = M["overall"]
+        if o:
+            L.append(f"- mean error {o['mean']:+.3f} goals, MAE {o['mae']:.3f} goals (n={o['n']}) {o['flag']}")
+        if M["gap_prob_at_close"]:
+            g = M["gap_prob_at_close"]
+            L.append(f"- cover-prob gap at Betfair closing line: mean {100*g['mean']:+.1f}pp, mean abs {100*g['mae']:.1f}pp (n={g['n']})")
+        for dim, segs in M["by"].items():
+            L += ["", f"### bias by {dim}", md_table(["segment", "n", "mean error", "MAE", "flag"],
+                  [[k, v["n"], f"{v['mean']:+.3f}", f"{v['mae']:.3f}", v["flag"]] for k, v in sorted(segs.items(), key=lambda kv: -kv[1]["n"])])]
+        f = M["flagged"]
+        L += ["", "### flagged games (|gap|>=0.5 at morning snapshot; side the model prefers, at Betfair's line)",
+              f"- n={f['n']} outcomes={f['outcomes']} cover rate={_fmtp(f['cover_rate'])} "
+              f"mean return @evens={_fmtp(f['mean_return_at_evens'])} mean return @BF back after commission="
+              f"{_fmtp(f['mean_return_at_bf_back_after_comm'])} (priced n={f['n_priced']}) {f['flag']}"]
+        m = M["line_movement"]
+        L += ["", "### Betfair line movement morning -> close",
+              f"- toward our line {m.get('toward_model', 0)}, away {m.get('away_from_model', 0)}, "
+              f"no move/no view {m.get('no_move_or_no_view', 0)} (n={m['n']}) {m['flag']}", ""]
+    return "\n".join(L) + "\n"
+
 # ----------------------------------------------------------------------------- export
 
 def export_csv(con, outdir=EXPORT_DIR):
@@ -969,8 +1304,13 @@ def export_csv(con, outdir=EXPORT_DIR):
         with open(p, "w", newline="") as f:
             w = csv.writer(f); w.writerow(cols); w.writerows([list(r) for r in rows])
         written[tab] = len(rows)
+    rows = [ah_sheet_row(r) for r in load_ah_rows(con, latest_only=False)]
+    with open(os.path.join(outdir, "ah_lines.csv"), "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=AH_SHEET_COLS); w.writeheader(); w.writerows(rows)
+    written["ah_lines"] = len(rows)
     with open(os.path.join(outdir, "_manifest.json"), "w") as f:
-        json.dump({"exported_at": now_utc(), "tabs": written}, f, indent=2)
+        json.dump({"exported_at": now_utc(), "tabs": written,
+                   "sheet_tab_names": {**{t: t for t in written}, **TAB_NAMES, **DERIVED_TABS}}, f, indent=2)
     return written
 
 # ----------------------------------------------------------------------------- CLI
@@ -1026,6 +1366,31 @@ def main(argv=None):
     p.add_argument("--min-n", type=int, default=MIN_N)
     p = P("list"); p.add_argument("table", choices=list(SHEET_VIEWS)); p.add_argument("--limit", type=int, default=50)
     p = P("export"); p.add_argument("--out", default=EXPORT_DIR)
+    p = P("add-ah-line", help="log one model-vs-Betfair AH snapshot (immutable)")
+    p.add_argument("--fixture", type=int, required=True); p.add_argument("--model", required=True)
+    p.add_argument("--snapshot", required=True, choices=["morning", "close"])
+    p.add_argument("--bf-line", type=float, required=True, help="Betfair main AH line, HOME perspective")
+    p.add_argument("--captured-at", required=True, help="Betfair capture time (UTC)"); p.add_argument("--source", required=True)
+    p.add_argument("--lh", type=float); p.add_argument("--la", type=float); p.add_argument("--rho", type=float)
+    p.add_argument("--model-line", type=float); p.add_argument("--model-price", type=float); p.add_argument("--model-cover-prob", type=float)
+    for x in ("bf-back-home", "bf-lay-home", "bf-back-away", "bf-lay-away", "bf-liquidity", "bf-lay-liquidity"):
+        p.add_argument("--" + x, type=float)
+    p.add_argument("--odds-id", type=int); p.add_argument("--confidence", help="specialist confidence")
+    p.add_argument("--stake", type=float); p.add_argument("--stake-selection", choices=["HOME", "AWAY", "NONE"])
+    p.add_argument("--stake-odds", type=float); p.add_argument("--stake-ev-pct", type=float)
+    p.add_argument("--commission", type=float, default=AH_COMMISSION); p.add_argument("--notes")
+    p = P("add-context", help="log a team-news / context note (immutable)")
+    p.add_argument("--fixture", type=int); p.add_argument("--team"); p.add_argument("--category", required=True)
+    p.add_argument("--note", required=True); p.add_argument("--status", required=True, choices=["confirmed", "speculative"])
+    p.add_argument("--impact", help="expected line impact (estimate), e.g. '+0.25 to away'")
+    p.add_argument("--source", required=True); p.add_argument("--captured-at")
+    for nm in ("ah-report", "ah-review"):
+        p = P(nm); p.add_argument("--from", dest="frm"); p.add_argument("--to"); p.add_argument("--model")
+        p.add_argument("--competition"); p.add_argument("--out"); p.add_argument("--json", action="store_true")
+        p.add_argument("--min-n", type=int, default=MIN_N)
+    p.add_argument("--save", action="store_true", help="also write reports/ah-review-<date>.md")
+    sp.choices["ah-report"].add_argument("--date", help="UTC date YYYY-MM-DD (sets --from/--to)")
+    sp.choices["ah-report"].add_argument("--flagged", action="store_true", help="only FLAG/WATCH rows")
     a = ap.parse_args(argv)
 
     if a.cmd == "init":
@@ -1079,6 +1444,27 @@ def main(argv=None):
         cur = con.execute(SHEET_VIEWS[a.table] + f" LIMIT {int(a.limit)}") if "ORDER BY" in SHEET_VIEWS[a.table] else con.execute(SHEET_VIEWS[a.table])
         cols = [d[0] for d in cur.description]
         print(md_table(cols, [["" if v is None else str(v)[:60] for v in r] for r in cur.fetchall()]))
+    elif c == "add-ah-line":
+        print(add_ah_line(con, a.fixture, a.model, a.snapshot, a.bf_line, a.captured_at, a.source, a.lh, a.la, a.rho,
+                          a.model_line, a.model_price, a.model_cover_prob, a.bf_back_home, a.bf_lay_home, a.bf_back_away,
+                          a.bf_lay_away, a.bf_liquidity, a.bf_lay_liquidity, a.odds_id, a.confidence, a.stake,
+                          a.stake_selection, a.stake_odds, a.stake_ev_pct, None, a.commission, a.notes, act or "manager"))
+    elif c == "add-context":
+        print(add_context(con, a.category, a.note, a.status, a.source, a.captured_at, a.fixture, a.team, a.impact,
+                          act or "match_intelligence"))
+    elif c == "ah-report":
+        frm, to = a.frm, a.to
+        if a.date:
+            d0 = dt.date.fromisoformat(a.date); frm, to = d0.isoformat(), (d0 + dt.timedelta(days=1)).isoformat()
+        md, rows = ah_report(con, frm, to, a.model, a.competition, a.flagged)
+        if a.json: print(json.dumps([ah_sheet_row(r) for r in rows], indent=2))
+        else: print(md)
+        if a.out: open(a.out, "w").write(md)
+    elif c == "ah-review":
+        rv = ah_review(con, a.model, a.frm, a.to, a.competition, a.min_n); md = ah_review_markdown(rv, a.min_n)
+        print(json.dumps(rv, indent=2, default=str) if a.json else md)
+        out = a.out or (os.path.join(HERE, "reports", f"ah-review-{now_utc()[:10]}.md") if a.save else None)
+        if out: os.makedirs(os.path.dirname(out), exist_ok=True); open(out, "w").write(md)
     elif c == "export":
         for tab, n in export_csv(con, a.out).items():
             print(f"{tab}.csv: {n} rows")
