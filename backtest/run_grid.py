@@ -5,14 +5,15 @@ from multiprocessing import Pool
 import dcwf
 
 OUT = os.path.join(dcwf.HERE, "results", "preds"); os.makedirs(OUT, exist_ok=True)
-GRID = dict(hl=[60, 92, 180, 365], ha=["fitted", "shrunk50", "fixed"], rho=["fitted", "0"], lam=[1.0, 3.0, 10.0], alpha=[1.0, 0.5, 0.0])
+GRID = dict(hl=[60, 92, 180, 365], ha=["fitted", "shrunk50", "fixed"], rho=["fitted", "0"], lam=[1.0, 3.0, 10.0], alpha=[0.5])
+ALPHA_2627 = [1.0, 0.0]   # xG exists only in 2026-27, so other alphas are run on 2026-27 only
 START = "2223"
 DF = dcwf.load_all()
 
 def job(cfg):
     p = os.path.join(OUT, dcwf.config_name(cfg) + ".csv")
     if os.path.exists(p): return p
-    r = dcwf.walk_forward(DF, cfg, START)
+    r = dcwf.walk_forward(DF, cfg, START if cfg["alpha"] == 0.5 else "2627")
     m = dcwf.DC(np.log(2) / cfg["hl"], cfg["lam"], cfg["alpha"], dcwf.promoted_prior(DF, "2627"),
                 *((cfg["ha"], 0.0) if cfg["ha"] in ("fitted", "fixed") else ("shrunk", float(cfg["ha"][6:]))),
                 cfg["rho"] if cfg["rho"] == "fitted" else float(cfg["rho"])).fit(DF, "2026-11-27")
@@ -23,6 +24,7 @@ def job(cfg):
 
 if __name__ == "__main__":
     cfgs = [dict(zip(GRID, v)) for v in itertools.product(*GRID.values())]
+    cfgs += [dict(c, alpha=a) for c in list(cfgs) for a in ALPHA_2627]
     t = time.time()
     with Pool(8) as pool:
         for i, p in enumerate(pool.imap_unordered(job, cfgs)):
